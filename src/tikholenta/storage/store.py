@@ -136,13 +136,24 @@ class Store:
         return int(rows[0][0]) if rows else 0
 
     # -------------------------------------------------------------- sources
+    _UPSERT_SOURCE_SQL = (
+        "INSERT INTO sources (id, name, rss_url, domain, tier, active) VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET name = excluded.name, rss_url = excluded.rss_url, "
+        "domain = excluded.domain, tier = excluded.tier, active = excluded.active"
+    )
+
     def save_source(self, source: SourceConfig) -> None:
-        self._execute(
-            "INSERT INTO sources (id, name, rss_url, domain, tier, active) VALUES (?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, rss_url = excluded.rss_url, "
-            "domain = excluded.domain, tier = excluded.tier, active = excluded.active",
+        self._execute(*self._source_stmt(source))
+
+    def _source_stmt(self, source: SourceConfig) -> tuple[str, list[Any]]:
+        return (
+            self._UPSERT_SOURCE_SQL,
             [source.id, source.name, source.rss, source.domain, source.tier.value, int(source.active)],
         )
+
+    def save_source_batch(self, sources: list[SourceConfig]) -> None:
+        if sources:
+            self._client.batch([self._source_stmt(source) for source in sources])
 
     # -------------------------------------------------------------- articles
     _INSERT_ARTICLE_SQL = (
