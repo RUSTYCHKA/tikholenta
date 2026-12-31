@@ -1,0 +1,49 @@
+# Курируемый список источников Тихоленты.
+# tier:
+#   A — официальный первоисточник / орган власти (высший уровень доверия)
+#   B — качественное медиа (может подтверждать в связке с другим независимым B)
+#   C — массовое издание / агрегатор (только лид, для подтверждения не считается)
+# Домены вне списка автоматически получают tier D (неизвестный).
+
+sources:
+  - id: cbr
+    name: Банк России
+    rss: https://www.cbr.ru/rss/RssNews
+    domain: cbr.ru
+    tier: A
+
+  - id: tass
+    name: ТАСС
+    rss: https://tass.ru/rss/v2.xml
+    domain: tass.ru
+    tier: B
+
+  - id: interfax
+    name: Интерфакс
+    rss: https://www.interfax.ru/rss.asp
+    domain: interfax.ru
+    tier: B
+
+  - id: rbc
+    name: РБК
+    rss: https://rssexport.rbc.ru/rbcnews/news/30/full.rss
+    domain: rbc.ru
+    tier: B
+
+  - id: kommersant
+    name: Коммерсантъ
+    rss: https://www.kommersant.ru/RSS/news.xml
+    domain: kommersant.ru
+    tier: B
+
+  - id: ria
+    name: РИА Новости
+    rss: https://ria.ru/export/rss2/archive/index.xml
+    domain: ria.ru
+    tier: B
+
+  - id: lenta
+    name: Лента.ру
+    rss: https://lenta.ru/rss/news
+    domain: lenta.ru
+    tier: C
