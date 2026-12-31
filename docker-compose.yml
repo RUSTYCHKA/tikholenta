@@ -1,0 +1,15 @@
+services:
+  bot:
+    build: .
+    image: tikholenta:local
+    container_name: tikholenta
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # В контейнере база лежит на volume ./data -> /app/data
+      TIKHOLENTA_DATABASE: file:/app/data/tikholenta.db
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./data:/app/data
+    stop_grace_period: 40s

@@ -15,6 +15,7 @@ dependencies = [
     "pyyaml>=6.0",
     "libsql-client>=0.3",
     "numpy>=1.26",
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]

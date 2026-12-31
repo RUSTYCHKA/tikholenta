@@ -1,19 +1,21 @@
-"""CLI Тихоленты: миграции, ингест RSS, один шаг long polling."""
+"""CLI Тихоленты: миграции, ингест RSS, разовый опрос и постоянный запуск на ПК."""
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
+from pathlib import Path
+import signal
 import sys
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 import httpx
+from dotenv import load_dotenv
 
+from .bot.daemon import BotDaemon, LeaseBusyError
 from .bot.handlers import make_demo_handler
 from .bot.polling import PollingRunner
-from .ingest.rss import USER_AGENT, fetch_source
-from .models import Article, SourceConfig
-from .providers.telegram import TelegramClient
+from .ingest.service import ingest_all
+from .providers.telegram import TelegramClient, TelegramError
 from .sources import load_sources
 from .storage.store import Store
 
@@ -24,6 +26,10 @@ def _open_store(database: str | None) -> Store:
     return store
 
 
+def _log(message: str) -> None:
+    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
     store = _open_store(args.database)
     store.close()
@@ -31,46 +37,15 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fetch_with_retry(client: httpx.Client, source: SourceConfig, attempts: int = 2) -> list[Article]:
-    """Скачать ленту с одной повторной попыткой: на раннерах GitHub бывают ReadTimeout."""
-    last_exc: Exception | None = None
-    for attempt in range(attempts):
-        try:
-            return fetch_source(client, source)
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            if attempt + 1 < attempts:
-                time.sleep(1.5)
-    assert last_exc is not None
-    raise last_exc
-
-
 def cmd_ingest(args: argparse.Namespace) -> int:
-    sources = load_sources(args.sources)
-    active = [source for source in sources if source.active]
     store = None if args.dry_run else _open_store(args.database)
-    if store is not None:
-        store.save_source_batch(sources)
-    total = 0
-    # Ленты качаем параллельно: один медленный источник не задерживает остальные.
-    with httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=30.0) as client:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = {source.id: pool.submit(_fetch_with_retry, client, source) for source in active}
-            for source in active:
-                try:
-                    articles = futures[source.id].result()
-                except Exception as exc:  # noqa: BLE001
-                    print(f"{source.id:12s} ошибка: {type(exc).__name__}: {exc}")
-                    continue
-                total += len(articles)
-                print(f"{source.id:12s} {len(articles):4d} статей")
-                if store is not None:
-                    store.save_articles(articles)
-    if store is not None:
-        print(f"Всего статей в базе: {store.count_articles()}")
-        store.close()
-    else:
-        print(f"[dry-run] получено статей: {total}")
+    try:
+        result = ingest_all(store, sources_path=args.sources)
+    finally:
+        if store is not None:
+            store.close()
+    if store is None:
+        print(f"[dry-run] получено статей: {result.articles}")
     return 0
 
 
@@ -100,9 +75,91 @@ def cmd_poll_once(args: argparse.Namespace) -> int:
         store.close()
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """Постоянный запуск на ПК: long polling Telegram + ингест RSS по таймеру."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print(
+            "Не задан TELEGRAM_BOT_TOKEN. Создайте .env в корне проекта "
+            "(см. .env.example) или задайте переменную окружения.",
+            file=sys.stderr,
+        )
+        return 2
+    database = args.database or os.environ.get("TIKHOLENTA_DATABASE")
+    store = _open_store(database)
+
+    def _on_sigterm(signum, frame):  # noqa: ANN001, ARG001
+        raise KeyboardInterrupt
+
+    previous_sigterm = None
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        pass
+
+    try:
+        with TelegramClient(token) as telegram:
+            try:
+                me = telegram.get_me()
+            except TelegramError as exc:
+                print(f"Telegram отклонил токен: {exc.code} {exc.description}", file=sys.stderr)
+                return 2
+            except httpx.HTTPError as exc:
+                print(f"Не удалось связаться с Telegram: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return 2
+            telegram.delete_webhook()
+            username = me.get("username") or "?"
+            _log(f"Бот @{username} запущен. БД: {store.url}")
+
+            sources = load_sources(args.sources)
+
+            def _ingest() -> None:
+                _log("Ингест RSS...")
+                result = ingest_all(store, sources=sources, log=_log)
+                _log(
+                    f"Ингест завершён: {result.articles} статей, "
+                    f"источников {result.sources_ok}/{result.sources_total}"
+                )
+
+            ingest_fn = None if args.no_ingest else _ingest
+            if ingest_fn is not None:
+                _log(f"Ингест будет запускаться каждые {args.ingest_every} с.")
+            else:
+                _log("Ингест отключён (--no-ingest).")
+            _log(f"Long polling: timeout={args.poll_timeout} с. Ctrl+C — остановить.")
+
+            daemon = BotDaemon(
+                telegram,
+                store,
+                make_demo_handler(telegram),
+                ingest=ingest_fn,
+                poll_timeout=args.poll_timeout,
+                ingest_every=float(args.ingest_every),
+                log=_log,
+            )
+            try:
+                daemon.run()
+            except LeaseBusyError as exc:
+                print(str(exc), file=sys.stderr)
+                return 1
+            except TelegramError as exc:
+                print(f"Ошибка Telegram: {exc.code} {exc.description}", file=sys.stderr)
+                return 2
+            except KeyboardInterrupt:
+                _log("Остановлено.")
+            return 0
+    finally:
+        store.close()
+        if previous_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            except (ValueError, OSError):
+                pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tikholenta", description="Тихолента — спокойные новости с проверкой фактов")
-    parser.add_argument("--database", default=None, help="URL базы: file:data/tikholenta.db или libsql://... (по умолчанию TURSO_DATABASE_URL)")
+    parser.add_argument("--database", default=None, help="URL базы: file:data/tikholenta.db или libsql://... (по умолчанию TIKHOLENTA_DATABASE, затем TURSO_DATABASE_URL, затем file:data/tikholenta.db)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_migrate = sub.add_parser("migrate", help="применить схему БД")
@@ -116,10 +173,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_poll = sub.add_parser("poll-once", help="один шаг long polling Telegram")
     p_poll.add_argument("--timeout", type=int, default=0, help="таймаут long poll, сек")
     p_poll.set_defaults(func=cmd_poll_once)
+
+    p_run = sub.add_parser("run", help="запустить бота и ингест в цикле (режим для ПК)")
+    p_run.add_argument("--sources", default=None, help="путь к sources.yaml")
+    p_run.add_argument(
+        "--poll-timeout",
+        type=int,
+        default=int(os.environ.get("POLL_TIMEOUT", "25")),
+        help="таймаут long poll, сек (по умолчанию 25)",
+    )
+    p_run.add_argument(
+        "--ingest-every",
+        type=int,
+        default=int(os.environ.get("INGEST_EVERY_SECONDS", "900")),
+        help="как часто обновлять RSS, сек (по умолчанию 900; 0 — при каждом цикле)",
+    )
+    p_run.add_argument("--no-ingest", action="store_true", help="не загружать RSS, только Telegram")
+    p_run.set_defaults(func=cmd_run)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    # .env из рабочей папки (PyCharm/терминал), иначе ищем вверх от пакета.
+    env_file = Path.cwd() / ".env"
+    if env_file.is_file():
+        load_dotenv(env_file, override=False)
+    else:
+        load_dotenv(override=False)
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
