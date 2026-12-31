@@ -21,7 +21,16 @@ def utcnow_iso() -> str:
 
 
 def _resolve_url(url: str) -> str:
-    """Для file:-URL сделать путь абсолютным и создать каталог."""
+    """Нормализовать URL подключения.
+
+    libsql:// переводим в https://: libsql-client тогда использует HTTP-протокол
+    Hrana (v1/execute, v1/batch), а не WebSocket. Актуальный Turso отклоняет
+    WebSocket-рукопожатие старого libsql-client (hrana2) с HTTP 400, а HTTP API
+    работает и для разовых CLI-запросов надёжнее.
+    Для file:-URL сделать путь абсолютным и создать каталог.
+    """
+    if url.startswith("libsql://"):
+        return "https://" + url[len("libsql://") :]
     if not url.startswith("file:") or url.startswith("file://"):
         return url
     raw = url[len("file:") :]
@@ -136,10 +145,14 @@ class Store:
         )
 
     # -------------------------------------------------------------- articles
-    def save_article(self, article: Article) -> None:
-        self._execute(
-            "INSERT INTO articles (id, source_id, url, title, summary, published_at, fetched_at, content_hash) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+    _INSERT_ARTICLE_SQL = (
+        "INSERT INTO articles (id, source_id, url, title, summary, published_at, fetched_at, content_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING"
+    )
+
+    def _article_stmt(self, article: Article) -> tuple[str, list[Any]]:
+        return (
+            self._INSERT_ARTICLE_SQL,
             [
                 article.id,
                 article.source_id,
@@ -151,6 +164,19 @@ class Store:
                 article.content_hash,
             ],
         )
+
+    def save_article(self, article: Article) -> None:
+        self._execute(*self._article_stmt(article))
+
+    def save_articles(self, articles: list[Article], *, chunk_size: int = 100) -> None:
+        """Сохранить пачку статей одним batch-запросом на каждые chunk_size.
+
+        На Turso каждый отдельный execute — сетевой round-trip; для сотен статей
+        это минуты вместо секунд. ON CONFLICT DO NOTHING делает вставку идемпотентной.
+        """
+        stmts = [self._article_stmt(article) for article in articles]
+        for start in range(0, len(stmts), chunk_size):
+            self._client.batch(stmts[start : start + chunk_size])
 
     def count_articles(self) -> int:
         rows = self._execute("SELECT COUNT(*) FROM articles")

@@ -47,8 +47,7 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             total += len(articles)
             print(f"{source.id:12s} {len(articles):4d} статей")
             if store is not None:
-                for article in articles:
-                    store.save_article(article)
+                store.save_articles(articles)
     if store is not None:
         print(f"Всего статей в базе: {store.count_articles()}")
         store.close()

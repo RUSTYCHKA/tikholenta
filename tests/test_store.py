@@ -80,6 +80,35 @@ def test_jobs_queue(store_factory) -> None:
     assert second != first
 
 
+def test_resolve_url_maps_libsql_to_https() -> None:
+    from tikholenta.storage.store import _resolve_url
+
+    assert _resolve_url("libsql://db.turso.io") == "https://db.turso.io"
+    assert _resolve_url("https://db.turso.io") == "https://db.turso.io"
+    assert _resolve_url("file:data/x.db").startswith("file:")
+
+
+def test_save_articles_in_batch_is_idempotent(store_factory) -> None:
+    store = store_factory()
+    now = datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc)
+    articles = [
+        Article(
+            id=f"a{i}",
+            source_id="tass",
+            source_name="ТАСС",
+            domain="tass.ru",
+            tier=SourceTier.B,
+            url=f"https://tass.ru/news/{i}",
+            title=f"Новость {i}",
+            published_at=now,
+        )
+        for i in range(250)
+    ]
+    store.save_articles(articles)
+    store.save_articles(articles)
+    assert store.count_articles() == 250
+
+
 def test_nested_directory_is_created(tmp_path) -> None:
     from tikholenta.storage.store import Store
 
